@@ -631,7 +631,7 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
         const permissionNotice = permissionChanged
           ? `## Permission change\nThe operator changed workspace permissions to ${mode ?? "configured defaults"}. Continue the current task with the updated tools and permissions. Inspect interrupted actions before retrying; do not repeat completed actions.`
           : undefined;
-        const refresh: SystemPromptRefresh = (currentSystemPrompt) => {
+        const refresh: SystemPromptRefresh = (currentSystemPrompt, separateNotice) => {
           if (params.isRawModelRun) {
             return currentSystemPrompt;
           }
@@ -644,7 +644,8 @@ export async function prepareEmbeddedAttemptSystemPrompt(params: {
             (prompt, transform) => transform(prompt),
             nextSystemPrompt.systemPrompt,
           );
-          const systemPrompt = permissionNotice ? `${composed}\n\n${permissionNotice}` : composed;
+          const systemPrompt =
+            permissionNotice && !separateNotice ? `${composed}\n\n${permissionNotice}` : composed;
           reportInputs.systemPrompt = systemPrompt.trim();
           reportInputs.skillsPrompt = nextSystemPrompt.skillsPrompt;
           Object.assign(

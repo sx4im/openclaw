@@ -1,3 +1,4 @@
+import { stripSystemPromptCacheBoundary } from "@openclaw/ai/internal/shared";
 import { stableStringify } from "@openclaw/normalization-core";
 import { sha256Hex } from "@openclaw/normalization-core/node-crypto";
 import { isRecord } from "@openclaw/normalization-core/record-coerce";
@@ -19,7 +20,6 @@ import {
   getAgentToolNodeInvocation,
 } from "../agent-tool-metadata.js";
 import type { ClientToolDefinition } from "../command/shared-types.js";
-import { getOpenClawSystemUpdateKind } from "../internal-runtime-context.js";
 import type { SessionEntry } from "../sessions/session-manager-types.js";
 import { shareSystemPromptPrefix } from "../sessions/system-prompt-pool.js";
 import {
@@ -34,7 +34,15 @@ import {
   type CacheTtlProjectionInput,
 } from "./cache-ttl-checkpoint.js";
 import { log } from "./logger.js";
+import { buildSystemUpdateMessage } from "./run/runtime-context-prompt.js";
+import { promptDelta } from "./session-prompt-delta.js";
 import { resolvePromptHistoryId } from "./session-prompt-history-id.js";
+import {
+  promptUpdateKeeps,
+  sentPromptUpdates,
+  SYSTEM_PROMPT_UPDATE_HEADER,
+  reconcilePromptUpdate,
+} from "./session-prompt-update.js";
 import {
   readToolCheckpointSource,
   readToolSurfaceCheckpoint,
@@ -75,6 +83,7 @@ type EmbeddedSessionPromptState = {
 type SystemPromptSeries = {
   prefix: string;
   hash: string;
+  renderedPrefix: string;
   routeKey: string;
   historyId: string | null;
   boundaryCount?: number;
@@ -97,7 +106,6 @@ type SystemPromptRoutePart = Exclude<(typeof SYSTEM_PROMPT_ROUTE_PARTS)[number],
 type SystemPromptRestartReason =
   | "new"
   | "history"
-  | "prompt-change"
   | "model-change"
   | "requester-mcp-listing"
   | `route:${SystemPromptRoutePart}`;
@@ -155,7 +163,7 @@ function changedPromptRoutePart(previous: unknown, current: string): SystemPromp
     before && after
       ? SYSTEM_PROMPT_ROUTE_PARTS.find((name) => name !== null && before[name] !== after[name])
       : undefined;
-  return part ? `route:${part}` : "prompt-change";
+  return part ? `route:${part}` : "new";
 }
 
 type ToolScope = {
@@ -755,9 +763,15 @@ export function resolveSessionSystemPromptSeries(params: SessionPromptSeriesInpu
   const afterCheckpoint = params.entries.slice(markerIndex + 1);
   const checkpoint = params.entries[markerIndex];
   const data = checkpoint?.type === "custom" ? checkpoint.data : undefined;
+  const checkpointed =
+    isRecord(data) && typeof data.renderedPrefix === "string"
+      ? stripSystemPromptCacheBoundary(data.renderedPrefix)
+      : undefined;
   const orphanedUpdate =
     !params.state.pendingSystemPrompt &&
-    afterCheckpoint.some((entry) => getOpenClawSystemUpdateKind(entry) === "prompt-update");
+    sentPromptUpdates(afterCheckpoint).some(
+      (text) => checkpointed === undefined || !promptUpdateKeeps(checkpointed, text),
+    );
   if (orphanedUpdate) {
     params.state.systemPrompt = undefined;
   }
@@ -772,7 +786,7 @@ export function resolveSessionSystemPromptSeries(params: SessionPromptSeriesInpu
       isRecord(data) &&
       typeof data.prefix === "string" &&
       data.hash === sha256Hex(data.prefix) &&
-      data.renderedPrefix === data.prefix &&
+      typeof data.renderedPrefix === "string" &&
       sameSystemPromptRoute(data.routeKey, params.routeKey) &&
       data.historyId === historyId &&
       !afterCheckpoint.some((later) => later.type === "model_change")
@@ -780,6 +794,7 @@ export function resolveSessionSystemPromptSeries(params: SessionPromptSeriesInpu
       series = {
         prefix: shareSystemPromptPrefix(data.prefix),
         hash: data.hash,
+        renderedPrefix: shareSystemPromptPrefix(data.renderedPrefix),
         routeKey: params.routeKey,
         historyId,
         boundaryCount: typeof data.boundaryCount === "number" ? data.boundaryCount : undefined,
@@ -823,23 +838,26 @@ export function prepareSessionSystemPrompt(
   params: SessionPromptSeriesInput & { systemPrompt: string; permissionNotice?: string },
 ) {
   const { permissionNotice, systemPrompt } = params;
-  const resolved = resolveSessionSystemPromptSeries(params);
-  const { series, historyId } = resolved;
-  const changed =
-    !resolved.restart &&
-    series!.prefix !== systemPrompt &&
-    (permissionNotice !== undefined ||
-      series!.permissionNotice === undefined ||
-      series!.prefix !== `${systemPrompt}\n\n${series!.permissionNotice}`);
-  const restart = resolved.restart || changed;
-  const prefix =
-    !restart || series?.prefix === systemPrompt
-      ? series!.prefix
+  const { series, historyId, restart, seriesStatus } = resolveSessionSystemPromptSeries(params);
+  const renderedPrefix =
+    series?.renderedPrefix === systemPrompt
+      ? series.renderedPrefix
       : shareSystemPromptPrefix(systemPrompt);
+  const sections =
+    !restart && series && series.renderedPrefix !== renderedPrefix
+      ? promptDelta(
+          stripSystemPromptCacheBoundary(series.renderedPrefix),
+          stripSystemPromptCacheBoundary(renderedPrefix),
+        )
+      : [];
+  if (permissionNotice && (restart || permissionNotice !== series?.permissionNotice)) {
+    sections.push(permissionNotice);
+  }
   const next: SystemPromptSeries = restart
     ? {
-        prefix,
-        hash: sha256Hex(prefix),
+        prefix: renderedPrefix,
+        hash: sha256Hex(renderedPrefix),
+        renderedPrefix,
         routeKey: params.routeKey,
         historyId,
         boundaryCount: params.historyBoundaryCount,
@@ -850,15 +868,43 @@ export function prepareSessionSystemPrompt(
     : {
         ...series!,
         boundaryCount: params.historyBoundaryCount,
+        renderedPrefix,
+        permissionNotice,
         usageRanking: params.state.usageRanking?.snapshot,
         restart: false,
       };
   const { state, routeKey } = params;
   let committed = false;
+  const update = sections.length
+    ? restart
+      ? sections.join("\n\n")
+      : `${SYSTEM_PROMPT_UPDATE_HEADER}\n\n${sections.join("\n\n")}`
+    : undefined;
+  const updateMessage = update
+    ? buildSystemUpdateMessage(update, "prompt-update", false)
+    : undefined;
   return {
     systemPrompt: next.prefix,
+    update: updateMessage,
+    updateFor: (history: readonly unknown[]) => {
+      if (restart || !series) {
+        return updateMessage;
+      }
+      const reconciled = reconcilePromptUpdate({
+        prefix: stripSystemPromptCacheBoundary(series.prefix),
+        renderedPrefix: stripSystemPromptCacheBoundary(renderedPrefix),
+        permissionNotice,
+        history,
+        fresh: update,
+      });
+      return reconciled === update
+        ? updateMessage
+        : reconciled
+          ? buildSystemUpdateMessage(reconciled, "prompt-update", false)
+          : undefined;
+    },
     restart,
-    seriesStatus: changed ? ("restarted:prompt-change" as const) : resolved.seriesStatus,
+    seriesStatus,
     commit: (restartRecorded = false) => {
       if (committed) {
         return;
@@ -900,19 +946,19 @@ export async function persistSessionSystemPrompt(
     snapshot.restart ||
     !previous ||
     snapshot.prefix !== previous.prefix ||
+    snapshot.renderedPrefix !== previous.renderedPrefix ||
     snapshot.routeKey !== previous.routeKey ||
     snapshot.historyId !== previous.historyId ||
     snapshot.boundaryCount !== previous.boundaryCount ||
     snapshot.permissionNotice !== previous.permissionNotice ||
     snapshot.usageRanking !== previous.usageRanking
   ) {
-    const checkpoint = { ...snapshot, renderedPrefix: snapshot.prefix };
     try {
       await appendEntry(
         "openclaw.system-prompt",
         toolSurface
           ? {
-              ...checkpoint,
+              ...snapshot,
               toolPolicy: toolSurface.toolPolicy,
               tools: toolSurface.tools,
               unresolvedToolNames: toolSurface.unresolvedToolNames,
@@ -920,7 +966,7 @@ export async function persistSessionSystemPrompt(
               publicationListing: toolSurface.publicationListing,
               requesterMcpListingKey: toolSurface.requesterMcpListingKey,
             }
-          : checkpoint,
+          : snapshot,
       );
     } catch (error) {
       state.systemPrompt = undefined;

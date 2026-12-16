@@ -1,7 +1,10 @@
 import { shareSystemPromptPrefix } from "../../sessions/system-prompt-pool.js";
 import type { buildConfiguredAgentSystemPromptParts } from "../../system-prompt-config.js";
 
-export type SystemPromptRefresh = ((currentSystemPrompt: string) => string) & {
+export type SystemPromptRefresh = ((
+  currentSystemPrompt: string,
+  separateNotice?: boolean,
+) => string) & {
   freshlyRendered?: boolean;
   permissionNotice?: string;
 };
