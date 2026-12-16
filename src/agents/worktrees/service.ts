@@ -1,4 +1,5 @@
 import { getRuntimeConfig, type OpenClawConfig } from "../../config/config.js";
+import { hasErrnoCode } from "../../infra/errors.js";
 import { startGitOperationTiming } from "../../infra/git-operation-timing.js";
 import { runGitReadOperation } from "../../infra/git-read-cache.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
@@ -50,7 +51,6 @@ import {
   insertRegistryWorktree,
   updateRegistryWorktree,
 } from "./registry.js";
-import { readRetiredCheckoutBacklog } from "./removal-git.js";
 import {
   claimManagedRemoval,
   removeManagedWorktreeWithAllocation,
@@ -68,6 +68,7 @@ import {
   prepareWarmWorktree,
 } from "./repository-setup.js";
 import { IDLE_GC_MS } from "./retention.js";
+import { readRetiredCheckoutBacklog } from "./retired-checkout-delete.js";
 import {
   captureWorktreeRunEndContext,
   withWorktreeRunEnd,
@@ -94,12 +95,9 @@ import {
 import { exactStateRetirementSchema } from "./snapshot-exact-state-contract.js";
 import { retireManagedWorktreeSnapshotById } from "./snapshot-host.js";
 import { restoreManagedWorktreeSnapshot, type WorktreeRestoreRequest } from "./snapshot-restore.js";
+import { StorageReclaimQueue } from "./storage-reclaim.js";
 import { resolveManagedWorktreeRoot } from "./storage-root.js";
-import {
-  collectRetiredWorktreeTemplates,
-  collectWorktreeTemplates,
-  type RetiredWorktreeTemplateCursor,
-} from "./template-cache.js";
+import { collectWorktreeTemplates } from "./template-cache.js";
 import { hasTemplatesAsync } from "./template-registry-async.js";
 import type { WorktreeWarmPoolRequest } from "./template-registry.js";
 import type {
@@ -145,8 +143,7 @@ export class ManagedWorktreeService {
   private readonly capacity: ReturnType<typeof createWorktreeCapacityOwner>;
   private readonly cleanupDeferrals: WorktreeCleanupDeferrals = new Map();
   private readonly orphanCleanup: WorktreeOrphanCleanup = { failures: new Map() };
-  private readonly retiredTemplateCursor: RetiredWorktreeTemplateCursor = {};
-  private artifactSweeps = 0;
+  readonly reclaim: StorageReclaimQueue;
   readonly maintainGit: ReturnType<typeof createWorktreeGitMaintenance>;
 
   constructor(options: ServiceOptions = {}) {
@@ -159,6 +156,7 @@ export class ManagedWorktreeService {
       env: this.envOverride,
       getConfig: this.getConfig,
     });
+    this.reclaim = new StorageReclaimQueue(this.env, this.getConfig);
   }
 
   private get env(): NodeJS.ProcessEnv {
@@ -543,6 +541,7 @@ export class ManagedWorktreeService {
     publication: WorktreeCreationPublication,
   ): Promise<ManagedWorktreeCreationOutcome> {
     let prepared = false;
+    await this.reclaim.payForCreation(destination.worktreePath, params.signal);
     try {
       const materialized = await withWorktreeSource(params, async (current) => {
         const created = await materializeRepositoryWorktree(
@@ -850,7 +849,7 @@ export class ManagedWorktreeService {
   }
 
   async collectArtifacts(
-    params: Pick<ManagedWorktreeGcParams, "admitOrphanRemoval" | "signal" | "commitGuard">,
+    params: Pick<ManagedWorktreeGcParams, "signal" | "commitGuard">,
   ): Promise<ManagedWorktreeGcResult> {
     return withWorktreeRunEnd(this.env, async () => {
       const progress = new WorktreeGcProgress();
@@ -860,9 +859,14 @@ export class ManagedWorktreeService {
         records,
         progress,
         Date.now(),
+        false,
       );
       return progress.result;
     });
+  }
+
+  async reclaimStorage(params: Pick<WorktreeMutationGuard, "signal" | "commitGuard">) {
+    return withWorktreeRunEnd(this.env, () => this.reclaim.step(params));
   }
 
   private async collectArtifactsInto(
@@ -870,53 +874,67 @@ export class ManagedWorktreeService {
     records: readonly ManagedWorktreeRecord[],
     progress: WorktreeGcProgress,
     now: number,
+    drain: boolean,
   ): Promise<void> {
-    const commitGuard = () => {
-      params.signal?.throwIfAborted();
-      params.commitGuard?.();
-    };
-    const phase = this.artifactSweeps++ % 3;
-    const collectTemplates = async () => {
-      try {
-        await collectRetiredWorktreeTemplates(
-          this.env,
-          {
-            signal: params.signal,
-            commitGuard,
-            admitRemoval: params.admitOrphanRemoval,
-            beforeRemoval: params.beforeOrphanRemoval,
-            cursor: this.retiredTemplateCursor,
-            presentFirst: phase === 2,
-          },
-          (error, id) => progress.error("templates", error, id),
-        );
-      } catch (error) {
-        commitGuard();
-        progress.error("templates", error);
-        log.warn(`retired worktree template cleanup deferred: ${String(error)}`);
-      }
-    };
-    if (phase !== 1) {
-      await collectTemplates();
-    }
-    const result = await collectRetiredWorktreeArtifacts({
+    const reported = new Set<string>();
+    const paused = drain && (await this.drainReclaimQueue(params, progress, reported));
+    const { orphansQueued, snapshotsPruned } = await collectRetiredWorktreeArtifacts({
       env: this.env,
       getConfig: this.getConfig,
       records,
       expiresBefore: now - SNAPSHOT_RETENTION_MS,
       retryDeferred: params.retryDeferred,
-      beforeOrphanRemoval: params.beforeOrphanRemoval,
-      admitOrphanRemoval: params.admitOrphanRemoval,
       progress,
       orphanCleanup: this.orphanCleanup,
       guard: params,
       beforeRemoval: params.beforeArtifactRemoval,
       automatic: params.automatic,
     });
-    Object.assign(progress.result, result);
-    if (phase === 1) {
-      await collectTemplates();
+    progress.result.snapshotsPruned += snapshotsPruned;
+    if (drain && !paused && orphansQueued + snapshotsPruned > 0) {
+      await this.drainReclaimQueue(params, progress, reported);
     }
+  }
+
+  private async drainReclaimQueue(
+    params: ManagedWorktreeGcParams,
+    progress: WorktreeGcProgress,
+    reported: Set<string>,
+  ): Promise<boolean> {
+    let paused = false;
+    const first = (target: string) => !reported.has(target) && Boolean(reported.add(target));
+    try {
+      progress.result.orphansDeleted += await this.reclaim.drain(
+        {
+          signal: params.signal,
+          commitGuard: params.commitGuard,
+          retryDeferred: params.retryDeferred,
+        },
+        {
+          onDeferred: (reason, target, preserved) => {
+            if (!first(preserved ?? target)) {
+              return;
+            }
+            if (preserved && !progress.result.retiredCheckoutPaths.includes(preserved)) {
+              progress.result.retiredCheckoutPaths.push(preserved);
+            }
+            progress.record("orphans", "deferred", reason, preserved ?? target);
+          },
+          onFailure: (error, target, stage) => {
+            paused ||= hasErrnoCode(error, "ERR_SPAWN_BROKER_UNAVAILABLE");
+            if (first(target)) {
+              progress.error(stage, error, target);
+            }
+          },
+        },
+      );
+    } catch (error) {
+      params.signal?.throwIfAborted();
+      params.commitGuard?.();
+      progress.error("orphans", error);
+      log.warn(`managed tree reclamation deferred: ${String(error)}`);
+    }
+    return paused;
   }
 
   async gc(params: ManagedWorktreeGcParams = {}): Promise<ManagedWorktreeGcResult> {
@@ -1019,7 +1037,7 @@ export class ManagedWorktreeService {
       await params.checkpoint?.(progress.result);
       assertCurrent();
       if (!params.deferArtifacts) {
-        await this.collectArtifactsInto(params, records, progress, now);
+        await this.collectArtifactsInto(params, records, progress, now, true);
       }
       try {
         await reapWorktreeRunLeases(this.env, leases.staleScopes, assertCurrent);
@@ -1031,6 +1049,13 @@ export class ManagedWorktreeService {
         await this.maintainGit({ ...params, progress });
       }
       assertCurrent();
+      try {
+        await this.reclaim.refresh(params);
+        progress.result.reclaimQueue = await this.reclaim.status();
+      } catch (error) {
+        assertCurrent();
+        progress.error("orphans", error);
+      }
       return progress.result;
     });
   }

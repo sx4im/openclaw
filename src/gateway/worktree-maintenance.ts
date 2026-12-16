@@ -10,6 +10,11 @@ import {
 import { WorktreeGcProgress } from "../agents/worktrees/gc-progress.js";
 import { createManagedWorktreeOwnerPolicy } from "../agents/worktrees/owner-protection.js";
 import { managedWorktrees, WORKTREE_GC_INTERVAL_MS } from "../agents/worktrees/service.js";
+import {
+  STORAGE_RECLAIM_INTERVAL_MS,
+  STORAGE_RECLAIM_PRESSURE_INTERVAL_MS,
+} from "../agents/worktrees/storage-reclaim.js";
+import { resolveManagedWorktreeRoot } from "../agents/worktrees/storage-root.js";
 import type { WorktreeWarmPoolRequest } from "../agents/worktrees/template-registry.js";
 import type {
   ManagedWorktreeGcReceipt,
@@ -50,6 +55,7 @@ type MaintenanceOwner = {
 const owners = new WeakMap<() => OpenClawConfig, MaintenanceOwner>();
 const REMOVAL_INTERVAL_MS = 60_000;
 const PRESSURE_BACKOFF_MS = 5 * 60_000;
+const RECLAIM_LATE_SKIP_MS = 30_000;
 
 function captureCleanupInputs(config: OpenClawConfig) {
   const defaults = config.agents?.defaults;
@@ -124,12 +130,9 @@ export function startWorktreeMaintenance(params: {
       });
       wake?.addEventListener("abort", resume, { once: true });
     });
-  const paceRemoval = async (assertCurrent: () => void, wake: AbortSignal, deadline?: number) => {
+  const paceRemoval = async (assertCurrent: () => void, wake: AbortSignal) => {
     for (;;) {
       assertCurrent();
-      if (deadline !== undefined && Math.max(scheduler.now(), nextRemovalAt) >= deadline) {
-        return false;
-      }
       const remaining = nextRemovalAt - scheduler.now();
       if (remaining > 0) {
         await pause(remaining, wake);
@@ -137,16 +140,13 @@ export function startWorktreeMaintenance(params: {
       }
       if (await hasIoPressure()) {
         assertCurrent();
-        if (deadline !== undefined) {
-          return false;
-        }
         await pause(PRESSURE_BACKOFF_MS, wake);
         continue;
       }
       assertCurrent();
       if (scheduler.now() >= nextRemovalAt) {
         nextRemovalAt = scheduler.now() + REMOVAL_INTERVAL_MS;
-        return true;
+        return;
       }
     }
   };
@@ -356,12 +356,6 @@ export function startWorktreeMaintenance(params: {
                   },
                   beforeTemplateRemoval: beforeRemoval,
                   beforeArtifactRemoval: assertBetweenRemovals,
-                  beforeOrphanRemoval: async (alreadyRetired) => {
-                    assertBetweenRemovals();
-                    if (!alreadyRetired) {
-                      await beforeRemoval();
-                    }
-                  },
                   checkpoint: async (progress) => {
                     Object.assign(current, progress);
                     if ((yielding ||= suspension.signal.aborted)) {
@@ -494,17 +488,12 @@ export function startWorktreeMaintenance(params: {
         async () => {
           await previousDrain;
           assertCurrent();
-          const deadline = scheduler.now() + PRESSURE_BACKOFF_MS - REMOVAL_INTERVAL_MS;
           const result = await managedWorktrees.collectArtifacts({
             signal: scheduler.signal,
             commitGuard: assertCurrent,
-            admitOrphanRemoval: (alreadyRetired) =>
-              alreadyRetired
-                ? scheduler.now() < deadline
-                : paceRemoval(assertCurrent, suspension.signal, deadline),
           });
           assertCurrent();
-          if (result.orphansDeleted || result.snapshotsPruned || result.issueCount) {
+          if (result.snapshotsPruned || result.issueCount) {
             params.onComplete(result);
           }
         },
@@ -519,6 +508,70 @@ export function startWorktreeMaintenance(params: {
         .finally(stopObserving);
     },
   });
+  const reclaimProbes = new Map<string, () => Promise<boolean>>();
+  const reclaimPressure = async () => {
+    const roots = new Set([
+      resolveManagedWorktreeRoot(process.env),
+      resolveManagedWorktreeRoot(process.env, params.getRuntimeConfig().worktreeRoot),
+    ]);
+    let pressured = false;
+    for (const root of roots) {
+      let probe = reclaimProbes.get(root);
+      if (!probe) {
+        probe = createHostIoPressureProbe(root);
+        reclaimProbes.set(root, probe);
+      }
+      pressured = (await probe()) || pressured;
+    }
+    return pressured;
+  };
+  const scheduleReclaim = (delayMs: number) => {
+    const dueAt = scheduler.now() + delayMs;
+    scheduler.schedule({
+      id: "maintenance:worktrees:reclaim",
+      delayMs,
+      run: async () => {
+        if (scheduler.signal.aborted || owners.get(params.getRuntimeConfig) !== owner) {
+          return;
+        }
+        const startedAt = scheduler.now();
+        let next = STORAGE_RECLAIM_INTERVAL_MS;
+        if (isActive() && startedAt - dueAt < RECLAIM_LATE_SKIP_MS) {
+          const suspension = new AbortController();
+          const stopObserving = onGatewaySuspendAdmissionChange((phase) => {
+            if (phase !== "accepting") {
+              suspension.abort(suspended);
+            }
+          });
+          const signal = AbortSignal.any([scheduler.signal, suspension.signal]);
+          await runWithGatewayIndependentRootWorkAdmission(
+            async () => {
+              await previousDrain;
+              signal.throwIfAborted();
+              assertActive();
+              await managedWorktrees.reclaimStorage({ signal, commitGuard: assertActive });
+            },
+            "runtime:worktree-reclaim",
+            signal,
+          )
+            .catch((error: unknown) => {
+              if (error !== suspended && !scheduler.signal.aborted && isActive()) {
+                params.onError(`Managed tree reclamation failed: ${String(error)}`);
+              }
+            })
+            .finally(stopObserving);
+          if (await reclaimPressure()) {
+            next = STORAGE_RECLAIM_PRESSURE_INTERVAL_MS;
+          }
+          next = Math.max(0, next - (scheduler.now() - startedAt));
+        }
+        if (!scheduler.signal.aborted && owners.get(params.getRuntimeConfig) === owner) {
+          scheduleReclaim(next);
+        }
+      },
+    });
+  };
+  scheduleReclaim(0);
   scheduler.schedule({
     id: "maintenance:worktrees:git",
     delayMs: PRESSURE_BACKOFF_MS,

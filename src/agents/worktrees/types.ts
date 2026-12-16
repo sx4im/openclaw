@@ -188,6 +188,7 @@ export type ManagedWorktreeGcResult = {
   orphansRetired: number;
   retiredCheckoutPaths: string[];
   retiredCheckoutBacklog?: import("./retired-worktree-cleanup-contract.js").RetiredCheckoutBacklog;
+  reclaimQueue?: import("./storage-reclaim.js").StorageReclaimFilesystem[];
   snapshotsPruned: number;
   scratch?: import("../../infra/scratch-cleanup.js").ScratchCleanupResult;
   scratchDeferred?: "io-pressure";

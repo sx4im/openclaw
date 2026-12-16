@@ -189,6 +189,19 @@ export const WorktreesGcResultSchema = closedObject({
       bytesComplete: Type.Boolean(),
     }),
   ),
+  reclaimQueue: Type.Optional(
+    Type.Array(
+      closedObject({
+        filesystem: NonEmptyString,
+        depth: Type.Integer({ minimum: 0 }),
+        subvolumes: Type.Integer({ minimum: 0 }),
+        oldestQueuedAt: Type.Optional(Type.Number({ minimum: 0 })),
+        reclaimedLastHour: Type.Integer({ minimum: 0 }),
+        metadataBytesUsed: Type.Optional(Type.Integer({ minimum: 0 })),
+        aboveHighWaterSince: Type.Optional(Type.Number({ minimum: 0 })),
+      }),
+    ),
+  ),
   outcome: Type.Optional(Type.String({ enum: ["completed", "deferred", "partial"] })),
   issues: Type.Optional(
     Type.Array(

@@ -8,10 +8,6 @@ import timers from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 import { getHeapStatistics } from "node:v8";
-import {
-  RETIRED_CHECKOUT_PRESSURE,
-  RETIRED_CHECKOUT_YIELD,
-} from "../../src/agents/worktrees/retired-worktree-cleanup-contract.js";
 
 const { values } = parseArgs({
   options: {
@@ -21,9 +17,6 @@ const { values } = parseArgs({
     "file-bytes": { type: "string", default: "18432" },
     "reservation-counter": { type: "string" },
     reflink: { type: "boolean", default: false },
-    "fake-reservations": { type: "boolean", default: false },
-    "fake-commits": { type: "boolean", default: false },
-    "commit-counter": { type: "string" },
   },
 });
 assert(values.output);
@@ -54,23 +47,6 @@ if (values.reflink) {
 }
 const entryCount = sizes.size;
 let peakReservationBytes = 0;
-let simulatedMs = 0;
-let simulatedReservation = 0;
-const simulated = values["fake-reservations"] || values["fake-commits"];
-if (simulated) {
-  assert(
-    values["reservation-counter"],
-    "Bind a writable fake counter over this filesystem's sysfs counter",
-  );
-  fs.writeFileSync(values["reservation-counter"], "0\n");
-}
-if (values["fake-commits"]) {
-  assert(values["commit-counter"] && !values["fake-reservations"]);
-  fs.writeFileSync(
-    values["commit-counter"],
-    "commits 0\ntotal_commit_ms 0\nlast_commit_ms 0\ncur_commit_ms 0\n",
-  );
-}
 const sampleReservation = () => {
   if (values["reservation-counter"]) {
     peakReservationBytes = Math.max(
@@ -92,18 +68,6 @@ const count = (target: fs.PathLike) => {
   entries++;
   bytes += sizes.get(name)!;
   sizes.delete(name);
-  if (values["fake-reservations"]) {
-    simulatedReservation += 3 * 1024 ** 2;
-    fs.writeFileSync(values["reservation-counter"]!, String(simulatedReservation));
-  }
-  if (values["fake-commits"]) {
-    const commits = Math.floor((entryCount - sizes.size) / 8192);
-    fs.writeFileSync(values["reservation-counter"]!, String(39.6 * 1024 ** 3));
-    fs.writeFileSync(
-      values["commit-counter"]!,
-      `commits ${commits}\ntotal_commit_ms ${commits * 600}\nlast_commit_ms ${commits ? 600 : 0}\ncur_commit_ms 0\n`,
-    );
-  }
   if (entries % 128 === 0) {
     sampleReservation();
   }
@@ -125,18 +89,7 @@ fs.rmSync = (target, options) => {
 };
 timers.setTimeout = async (ms, value, options) => {
   const start = performance.now();
-  const result = await sleep(simulated ? 0 : ms, value, options);
-  if (simulated) {
-    const previousCommit = Math.floor(simulatedMs / 30_000);
-    simulatedMs += ms ?? 1;
-    if (values["fake-reservations"] && Math.floor(simulatedMs / 30_000) > previousCommit) {
-      simulatedReservation = 0;
-      fs.writeFileSync(values["reservation-counter"]!, "0\n");
-    }
-  }
-  if (values["fake-commits"] && ms === 30_000) {
-    fs.writeFileSync(values["reservation-counter"]!, String(19 * 1024 ** 3));
-  }
+  const result = await sleep(ms, value, options);
   batches.push({ entries, bytes, pauseMs: ms ?? 1, actualPauseMs: performance.now() - start });
   entries = 0;
   bytes = 0;
@@ -155,29 +108,11 @@ const sampler = setInterval(sampleReservation, 20);
 const worker = values.worker
   ? pathToFileURL(path.resolve(values.worker)).href
   : new URL("../../src/agents/worktrees/retired-worktree-cleanup.worker.js", import.meta.url).href;
-const passes: { elapsedMs: number; removed: number; yielded: boolean }[] = [];
 const exitCode = process.exitCode;
 try {
-  do {
-    const passStart = performance.now();
-    const before = sizes.size;
-    process.exitCode = undefined;
-    await import(`${worker}?pass=${passes.length}`);
-    const pressured = process.exitCode === RETIRED_CHECKOUT_PRESSURE;
-    const yielded = pressured || process.exitCode === RETIRED_CHECKOUT_YIELD;
-    passes.push({
-      elapsedMs: performance.now() - passStart,
-      removed: before - sizes.size,
-      yielded,
-    });
-    if (!yielded) {
-      break;
-    }
-    process.argv[3] = "resume";
-    if (pressured) {
-      await timers.setTimeout(30_000);
-    }
-  } while (sizes.size);
+  process.exitCode = undefined;
+  await import(worker);
+  assert.equal(process.exitCode ?? 0, 0, "Retired checkout worker did not finish");
 } finally {
   clearInterval(sampler);
   sampleReservation();
@@ -203,9 +138,6 @@ const report = {
   cpuMs: (used.user + used.system) / 1000,
   allocatedBytes,
   peakReservationBytes,
-  passes,
-  maxPassMs: Math.max(...passes.map((pass) => pass.elapsedMs)),
-  simulatedMs: simulated ? simulatedMs : undefined,
   loadBefore,
   loadAfter: os.loadavg(),
   maxBatchEntries: Math.max(...batches.map((batch) => batch.entries)),

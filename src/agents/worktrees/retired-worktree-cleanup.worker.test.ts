@@ -6,7 +6,6 @@ import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
 import timers from "node:timers/promises";
 import { afterEach, expect, it, vi } from "vitest";
-import { createDeferred } from "../../../test/helpers/promise.js";
 import { useAutoCleanupTempDirTracker } from "../../../test/helpers/temp-dir.js";
 import { runtimeProcessEntrypoints } from "../../infra/runtime-process-entrypoints.js";
 import {
@@ -14,12 +13,7 @@ import {
   resolveRuntimeWorkerUrl,
 } from "../../infra/runtime-worker-url.js";
 import { runCommandWithTimeout } from "../../process/exec.js";
-import {
-  RETIRED_CHECKOUT_COMPLETE_WITH_PRESSURE,
-  RETIRED_CHECKOUT_IN_USE,
-  RETIRED_CHECKOUT_PRESSURE,
-  RETIRED_CHECKOUT_YIELD,
-} from "./retired-worktree-cleanup-contract.js";
+import { RETIRED_CHECKOUT_IN_USE } from "./retired-worktree-cleanup-contract.js";
 
 const directories = useAutoCleanupTempDirTracker(afterEach);
 afterEach(() => {
@@ -27,160 +21,38 @@ afterEach(() => {
   syncBuiltinESMExports();
 });
 
-it.each([
-  ["btrfs", "7:0", [132, 132, 132, 4]],
-  ["ext4", "7:0", [132, 4]],
-  ["btrfs", "7:1", [132, 4]],
-])("paces reservations only on the removal filesystem (%s, %s)", async (type, device, expected) => {
+it.skipIf(process.platform === "win32")("finishes a verified subvolume deletion", async () => {
   vi.resetModules();
-  const root = directories.make("retired-reservation-");
-  const retired = path.join(root, "retired");
-  const volume = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-  const sysfs = path.join(root, "sys/fs/btrfs", volume);
-  await fs.mkdir(retired);
-  await fs.mkdir(path.join(sysfs, "devices/loop0"), { recursive: true });
-  await fs.mkdir(path.join(sysfs, "allocation/metadata"), { recursive: true });
-  await fs.writeFile(path.join(sysfs, "devices/loop0/dev"), `${device}\n`);
-  const counter = path.join(sysfs, "allocation/metadata/bytes_may_use");
-  await fs.writeFile(counter, "0\n");
-  for (let index = 0; index < 260; index++) {
-    await fs.writeFile(path.join(retired, String(index)), "x");
-  }
-  const open = fs.open.bind(fs);
-  const readFile = fs.readFile.bind(fs);
-  const readdir = fs.readdir.bind(fs);
-  const stat = fs.stat.bind(fs);
-  vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-  vi.spyOn(fs, "open").mockImplementation((target, flags, mode) =>
-    open(
-      String(target).startsWith("/sys/") || String(target).startsWith("/proc/")
-        ? path.join(root, String(target))
-        : target,
-      flags,
-      mode,
-    ),
-  );
-  vi.spyOn(fs, "readFile").mockImplementation((target, options) => {
-    if (typeof target === "string" && target.startsWith("/proc/self/fdinfo/")) {
-      return Promise.resolve("mnt_id:\t123\n");
-    }
-    if (target === "/proc/self/mountinfo") {
-      return Promise.resolve(`123 1 0:42 / / rw - ${type} /dev/loop0 rw\n`);
-    }
-    return readFile(target, options);
-  });
-  vi.spyOn(fs, "readdir").mockImplementation((target, options) =>
-    readdir(String(target).startsWith("/sys/") ? path.join(root, String(target)) : target, options),
-  );
-  vi.spyOn(fs, "stat").mockImplementation(async (target, options) => {
-    if (target === "/dev/loop0") {
-      return Object.assign(await stat(retired, { bigint: true }), { rdev: 1792n });
-    }
-    return stat(target, options);
-  });
-  const remaining: number[] = [];
-  const values = [41, 30, 19, 0];
-  vi.spyOn(timers, "setTimeout").mockImplementation(async () => {
-    remaining.push(fsSync.readdirSync(retired).length);
-    await fs.writeFile(counter, String((values.shift() ?? 0) * 1024 ** 3));
-  });
-  const argv = process.argv;
-  const exitCode = process.exitCode;
-  syncBuiltinESMExports();
-  process.argv = [argv[0]!, argv[1]!, retired];
-  try {
-    for (let pass = 0; pass < 5; pass++) {
-      vi.resetModules();
-      const processUse = await import("./retired-worktree-process-use.js");
-      vi.spyOn(processUse, "inspectIdleRetiredCheckout").mockResolvedValue(undefined);
-      process.exitCode = undefined;
-      await import("./retired-worktree-cleanup.worker.js");
-      if (process.exitCode !== RETIRED_CHECKOUT_PRESSURE) {
-        break;
-      }
-      process.argv[3] = "resume";
-      await timers.setTimeout(30_000);
-    }
-  } finally {
-    process.argv = argv;
-    process.exitCode = exitCode;
-  }
-  expect(remaining).toEqual(expected);
-  expect(fsSync.existsSync(retired)).toBe(false);
-});
-
-it.each([
-  { phase: "process inspection", healthyProbes: 1, remaining: 260 },
-  { phase: "first unlink burst", healthyProbes: 2, remaining: 132 },
-])("yields the pass when pressure begins during $phase", async ({ healthyProbes, remaining }) => {
-  vi.resetModules();
-  const root = directories.make("retired-worktree-batches-");
+  const root = await fs.realpath(directories.make("retired-subvolume-pressure-"));
   const retired = path.join(root, "retired");
   await fs.mkdir(retired);
-  for (let index = 0; index < 260; index++) {
-    await fs.writeFile(path.join(retired, String(index)), "x");
-  }
+  await fs.writeFile(path.join(root, "btrfs"), '#!/bin/sh\nrmdir "$4"\n', { mode: 0o755 });
+  const lstat = fsSync.lstatSync;
+  vi.spyOn(fsSync, "lstatSync").mockImplementation((...args) => {
+    const stat = lstat(...args);
+    return stat && args[0] === retired ? Object.assign(stat, { ino: 256 }) : stat;
+  });
   vi.spyOn(process, "platform", "get").mockReturnValue("linux");
   const processUse = await import("./retired-worktree-process-use.js");
-  vi.spyOn(processUse, "inspectIdleRetiredCheckout").mockResolvedValue(undefined);
-  const probe = vi.fn().mockResolvedValue(true);
-  for (let read = 0; read < healthyProbes; read++) {
-    probe.mockResolvedValueOnce(false);
-  }
-  const probeModule = await import("../../infra/host-io-pressure.js");
-  vi.spyOn(probeModule, "createHostIoPressureProbe").mockReturnValue(probe);
-  vi.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
+  vi.spyOn(processUse, "inspectIdleRetiredCheckout").mockResolvedValue({
+    path: retired,
+    dev: (await fs.stat(retired)).dev,
+  });
   const argv = process.argv;
   const exitCode = process.exitCode;
+  vi.stubEnv("PATH", `${root}${path.delimiter}${process.env.PATH}`);
   syncBuiltinESMExports();
   process.argv = [argv[0]!, argv[1]!, retired];
   try {
     await import("./retired-worktree-cleanup.worker.js");
-    expect(process.exitCode).toBe(RETIRED_CHECKOUT_PRESSURE);
-    expect(fsSync.readdirSync(retired)).toHaveLength(remaining);
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.lstat(retired)).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
     process.argv = argv;
     process.exitCode = exitCode;
+    vi.unstubAllEnvs();
   }
 });
-
-it.skipIf(process.platform === "win32")(
-  "finishes a verified subvolume deletion under sustained I/O pressure",
-  async () => {
-    vi.resetModules();
-    const root = await fs.realpath(directories.make("retired-subvolume-pressure-"));
-    const retired = path.join(root, "retired");
-    await fs.mkdir(retired);
-    await fs.writeFile(path.join(root, "btrfs"), '#!/bin/sh\nrmdir "$4"\n', { mode: 0o755 });
-    const lstat = fsSync.lstatSync;
-    vi.spyOn(fsSync, "lstatSync").mockImplementation((...args) => {
-      const stat = lstat(...args);
-      return stat && args[0] === retired ? Object.assign(stat, { ino: 256 }) : stat;
-    });
-    vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-    const processUse = await import("./retired-worktree-process-use.js");
-    vi.spyOn(processUse, "inspectIdleRetiredCheckout").mockResolvedValue({
-      path: retired,
-      dev: (await fs.stat(retired)).dev,
-    });
-    const probeModule = await import("../../infra/host-io-pressure.js");
-    vi.spyOn(probeModule, "createHostIoPressureProbe").mockReturnValue(async () => true);
-    const argv = process.argv;
-    const exitCode = process.exitCode;
-    vi.stubEnv("PATH", `${root}${path.delimiter}${process.env.PATH}`);
-    syncBuiltinESMExports();
-    process.argv = [argv[0]!, argv[1]!, retired];
-    try {
-      await import("./retired-worktree-cleanup.worker.js");
-      expect(process.exitCode).toBe(RETIRED_CHECKOUT_COMPLETE_WITH_PRESSURE);
-      await expect(fs.lstat(retired)).rejects.toMatchObject({ code: "ENOENT" });
-    } finally {
-      process.argv = argv;
-      process.exitCode = exitCode;
-      vi.unstubAllEnvs();
-    }
-  },
-);
 
 it("paces large files separately and unlinks symlinks without visiting their targets", async () => {
   vi.resetModules();
@@ -200,8 +72,6 @@ it("paces large files separately and unlinks symlinks without visiting their tar
     await file.truncate(size * 1024 * 1024);
     await file.close();
   }
-  const probeModule = await import("../../infra/host-io-pressure.js");
-  vi.spyOn(probeModule, "createHostIoPressureProbe").mockReturnValue(async () => false);
   const batches: { entries: number; bytes: number }[] = [];
   let batch = { entries: 0, bytes: 0 };
   const unlink = fsSync.unlinkSync;
@@ -339,8 +209,6 @@ it("refuses permission repair after an ancestor is replaced by an outside symlin
     fsSync.writeFileSync(path.join(target, "keep"), "outside data");
     fsSync.chmodSync(target, 0o555);
   }
-  const probeModule = await import("../../infra/host-io-pressure.js");
-  vi.spyOn(probeModule, "createHostIoPressureProbe").mockReturnValue(async () => false);
   let swapped = false;
   vi.spyOn(timers, "setTimeout").mockImplementation(async () => {
     if (!swapped) {
@@ -367,137 +235,6 @@ it("refuses permission repair after an ancestor is replaced by an outside symlin
   }
 });
 
-it("makes bounded deletion progress after a slow process scan", async () => {
-  const root = directories.make("retired-worktree-passes-");
-  const retired = path.join(root, "retired");
-  await fs.mkdir(retired);
-  for (let index = 0; index < 65; index++) {
-    await fs.writeFile(path.join(retired, String(index)), "x");
-  }
-  let now = 0;
-  vi.spyOn(process, "platform", "get").mockReturnValue("linux");
-  vi.spyOn(performance, "now").mockImplementation(() => now);
-  const unlink = fsSync.unlinkSync;
-  vi.spyOn(fsSync, "unlinkSync").mockImplementation((target) => {
-    unlink(target);
-    now += 1_000;
-  });
-  const argv = process.argv;
-  const exitCode = process.exitCode;
-  const remaining: number[] = [];
-  syncBuiltinESMExports();
-  process.argv = [argv[0]!, argv[1]!, retired];
-  try {
-    for (let pass = 0; pass < 3; pass++) {
-      vi.resetModules();
-      const processUse = await import("./retired-worktree-process-use.js");
-      vi.spyOn(processUse, "inspectIdleRetiredCheckout").mockImplementation(async () => {
-        now += 30_000;
-        return undefined;
-      });
-      const probeModule = await import("../../infra/host-io-pressure.js");
-      vi.spyOn(probeModule, "createHostIoPressureProbe").mockReturnValue(async () => false);
-      process.exitCode = undefined;
-      await import("./retired-worktree-cleanup.worker.js");
-      remaining.push(fsSync.existsSync(retired) ? fsSync.readdirSync(retired).length : 0);
-      expect(process.exitCode).toBe(pass < 2 ? RETIRED_CHECKOUT_YIELD : undefined);
-    }
-  } finally {
-    process.argv = argv;
-    process.exitCode = exitCode;
-  }
-  expect(remaining).toEqual([35, 5, 0]);
-});
-
-it.each([
-  { outcome: "drains healthy time slices without a cooldown", completeWithPressure: false },
-  {
-    outcome: "cools down after a completed pressured deletion without retrying",
-    completeWithPressure: true,
-  },
-])("$outcome", async ({ completeWithPressure }) => {
-  vi.resetModules();
-  const root = directories.make("retired-worktree-queued-");
-  const retired = ["first", "second", "third"].map((name) => path.join(root, name));
-  for (const directory of retired) {
-    await fs.mkdir(directory);
-    await fs.writeFile(path.join(directory, "retired-file"), "retired");
-  }
-  const runner = await import("../../process/exec-runner.js");
-  const run = runner.runCommandWithTimeout;
-  const started = new Set<string>();
-  const resumed = new Set<string>();
-  const cooldown = vi.spyOn(timers, "setTimeout").mockResolvedValue(undefined);
-  syncBuiltinESMExports();
-  vi.spyOn(runner, "runCommandWithTimeout").mockImplementation(async (argv, options) => {
-    const resuming = argv.at(-1) === "resume";
-    const directory = argv.at(resuming ? -2 : -1)!;
-    if (resuming) {
-      resumed.add(directory);
-    }
-    if (retired.includes(directory) && !started.has(directory)) {
-      started.add(directory);
-      if (completeWithPressure) {
-        const result = await run(argv, options);
-        return {
-          ...result,
-          code: result.code === 0 ? RETIRED_CHECKOUT_COMPLETE_WITH_PRESSURE : result.code,
-        };
-      }
-      return {
-        code: RETIRED_CHECKOUT_YIELD,
-        termination: "exit",
-        signal: null,
-        killed: false,
-        stdout: "",
-        stderr: "",
-      };
-    }
-    return await run(argv, options);
-  });
-  const { deleteRetiredCheckout } = await import("./removal-git.js");
-  await Promise.all(retired.map((directory) => deleteRetiredCheckout(directory)));
-  expect(await fs.readdir(root)).toEqual([]);
-  expect(started.size).toBe(retired.length);
-  expect(resumed).toEqual(new Set(completeWithPressure ? [] : retired));
-  expect(cooldown.mock.calls.filter(([delay]) => delay === 8_000)).toHaveLength(
-    completeWithPressure ? retired.length : 0,
-  );
-});
-
-it("checks deletion admission again before resuming a yielded worker", async () => {
-  vi.resetModules();
-  const retired = directories.make("retired-worktree-pass-admission-");
-  const closed = new Error("deletion admission closed");
-  let admitted = true;
-  const runner = await import("../../process/exec-runner.js");
-  const run = vi.spyOn(runner, "runCommandWithTimeout").mockImplementation(async () => {
-    admitted = false;
-    return {
-      code: RETIRED_CHECKOUT_YIELD,
-      termination: "exit",
-      signal: null,
-      killed: false,
-      stdout: "",
-      stderr: "",
-    };
-  });
-  const { deleteRetiredCheckout, isRetiredCheckoutDeletionPending } =
-    await import("./removal-git.js");
-  await expect(
-    deleteRetiredCheckout(retired, {
-      beforePass: () => {
-        if (!admitted) {
-          throw closed;
-        }
-      },
-    }),
-  ).rejects.toBe(closed);
-  expect(run).toHaveBeenCalledTimes(1);
-  expect((await fs.stat(retired)).isDirectory()).toBe(true);
-  expect(isRetiredCheckoutDeletionPending(retired)).toBe(false);
-});
-
 it.skipIf(process.platform !== "linux")(
   "preserves a retired checkout in use as a process cwd",
   async () => {
@@ -516,10 +253,12 @@ it.skipIf(process.platform !== "linux")(
       },
     );
     const exited = once(holder, "exit");
-    const { deleteRetiredCheckout } = await import("./removal-git.js");
+    const { deleteRetiredCheckout } = await import("./retired-checkout-delete.js");
     try {
       await once(holder.stdout, "data");
-      await expect(deleteRetiredCheckout(retired)).rejects.toThrow("A local process is using");
+      await expect(deleteRetiredCheckout(retired, process.env)).rejects.toThrow(
+        "A local process is using",
+      );
       const result = await runCommandWithTimeout(
         [
           process.execPath,
@@ -537,48 +276,10 @@ it.skipIf(process.platform !== "linux")(
       holder.kill();
       await exited;
     }
-    await deleteRetiredCheckout(retired);
+    await deleteRetiredCheckout(retired, process.env);
     expect(await fs.readdir(root)).toEqual([]);
   },
 );
-
-it("lets a second checkout delete while a new retirement waits to retry pressure", async () => {
-  vi.resetModules();
-  const root = directories.make("retired-worktree-pressure-queue-");
-  const paused = path.join(root, "paused");
-  const next = path.join(root, "next");
-  await Promise.all([fs.mkdir(paused), fs.mkdir(next)]);
-  const pausedRetry = createDeferred();
-  const canRetry = createDeferred();
-  vi.spyOn(timers, "setTimeout").mockImplementation(async (delay) => {
-    if (delay === 30_000) {
-      pausedRetry.resolve();
-      await canRetry.promise;
-    }
-  });
-  syncBuiltinESMExports();
-  const runner = await import("../../process/exec-runner.js");
-  const run = runner.runCommandWithTimeout;
-  vi.spyOn(runner, "runCommandWithTimeout").mockImplementation(run).mockResolvedValueOnce({
-    code: RETIRED_CHECKOUT_PRESSURE,
-    termination: "exit",
-    signal: null,
-    killed: false,
-    stdout: "",
-    stderr: "",
-  });
-  const { deleteRetiredCheckout } = await import("./removal-git.js");
-  const first = deleteRetiredCheckout(paused, { onQueued: () => {} });
-  try {
-    await pausedRetry.promise;
-    await deleteRetiredCheckout(next);
-    expect(await fs.readdir(root)).toEqual(["paused"]);
-  } finally {
-    canRetry.resolve();
-    await first;
-  }
-  expect(await fs.readdir(root)).toEqual([]);
-});
 
 it("preserves the Git marker and reports a failed cleanup preflight as an error", async () => {
   const retired = directories.make("retired-worktree-preflight-failure-");
@@ -594,8 +295,8 @@ it("preserves the Git marker and reports a failed cleanup preflight as an error"
     stdout: "",
     stderr: "Cannot read the process mount table",
   });
-  const { deleteRetiredCheckout } = await import("./removal-git.js");
-  await expect(deleteRetiredCheckout(retired)).rejects.toMatchObject({
+  const { deleteRetiredCheckout } = await import("./retired-checkout-delete.js");
+  await expect(deleteRetiredCheckout(retired, process.env)).rejects.toMatchObject({
     constructor: Error,
     message: "Cannot read the process mount table",
   });
@@ -616,7 +317,7 @@ it("reports the on-disk backlog for both retirement names without following syml
     await fs.writeFile(path.join(directory, "data"), "1234");
   }
   await fs.symlink(recovery, path.join(current, "symlink"), "junction");
-  const { readRetiredCheckoutBacklog } = await import("./removal-git.js");
+  const { readRetiredCheckoutBacklog } = await import("./retired-checkout-delete.js");
   await expect(readRetiredCheckoutBacklog(root)).resolves.toEqual({
     directories: 2,
     directoriesComplete: true,

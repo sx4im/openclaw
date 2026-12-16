@@ -18,6 +18,10 @@ export function formatWorktreeGcResult(
       `retired ${result.orphansRetired} orphan records`,
       backlog &&
         `${backlog.directoriesComplete ? "" : "at least "}${backlog.directories} retired checkout directories and ${backlog.bytesComplete ? "" : "at least "}${backlog.bytes} apparent bytes at sweep start`,
+      ...(result.reclaimQueue ?? []).map(
+        (queue) =>
+          `reclamation queue ${queue.filesystem}: ${queue.depth} queued (${queue.subvolumes} subvolumes), ${queue.reclaimedLastHour} reclaimed in the last hour${queue.metadataBytesUsed === undefined ? "" : `, metadata ${queue.metadataBytesUsed} bytes used`}`,
+      ),
       ...result.retiredCheckoutPaths.map((checkoutPath) => `preserved checkout: ${checkoutPath}`),
       `pruned ${result.snapshotsPruned} snapshots`,
       result.scratch &&

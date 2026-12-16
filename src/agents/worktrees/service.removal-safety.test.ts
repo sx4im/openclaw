@@ -2,9 +2,7 @@ import { execFile, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fsSync from "node:fs";
 import fs from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
 import path from "node:path";
-import timers from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { beforeEach, describe, expect, it, vi, afterEach } from "vitest";
@@ -135,29 +133,16 @@ describe("managed removal custody", () => {
     expect(registry(created.id)?.removedAt).toBeUndefined();
   });
 
-  it("preserves retired files through a yielded pass while releasing the checkout name", async () => {
+  it("preserves retired files while queued deletion waits and releases the checkout name", async () => {
     const created = await materialize("background-delete");
     const queued = await materialize("queued-delete");
     const run = commandRunner.runCommandWithTimeout;
     const pending = createDeferred();
     const started = createDeferred();
-    const completed = createDeferred();
     const finished = new Set<string>();
-    let expectedDeletions = 1;
     let retired = "";
-    let passes = 0;
-    const pause = timers.setTimeout;
-    vi.spyOn(timers, "setTimeout").mockImplementation(async (ms, value, options) => {
-      if (ms !== 30_000) {
-        return await pause(ms, value, options);
-      }
-      started.resolve();
-      await pending.promise;
-      return value;
-    });
-    syncBuiltinESMExports();
     vi.spyOn(commandRunner, "runCommandWithTimeout").mockImplementation(async (argv, options) => {
-      const target = argv.find((arg) => arg.includes(".openclaw-removing-")) ?? argv.at(-1)!;
+      const target = argv.at(-1)!;
       if (
         argv.at(-1) === "preflight" ||
         !target.includes(".openclaw-removing-") ||
@@ -165,24 +150,15 @@ describe("managed removal custody", () => {
       ) {
         return await run(argv, options);
       }
-      retired = target;
-      if (passes++ === 0) {
-        return {
-          stdout: "",
-          stderr: "",
-          code: 75,
-          signal: null,
-          killed: false,
-          termination: "exit",
-        };
+      if (!retired) {
+        retired = target;
+        started.resolve();
+        await pending.promise;
       }
       try {
         return await run(argv, options);
       } finally {
         finished.add(target);
-        if (finished.size >= expectedDeletions) {
-          completed.resolve();
-        }
       }
     });
     try {
@@ -190,7 +166,7 @@ describe("managed removal custody", () => {
       await started.promise;
       expect(path.basename(retired)).toContain(`.openclaw-removing-${created.id}.`);
       expect(await read(retired)).toBe("base\n");
-      expect((await service.gc()).orphansDeleted).toBe(0);
+      expect(await service.reclaimStorage({})).toBe(0);
       expect(await read(retired)).toBe("base\n");
       await expect(fs.stat(created.path)).rejects.toMatchObject({ code: "ENOENT" });
       expect(await git(repo, "branch", "--list", created.branch)).toBe("");
@@ -198,7 +174,6 @@ describe("managed removal custody", () => {
       expect(await read(restored.path)).toBe("base\n");
       expect(await git(repo, "show", `${removed.snapshotRef}:README.md`)).toBe("base");
       await remove(queued.id);
-      expectedDeletions = 2;
       const parent = path.dirname(queued.path);
       const siblings = (await fs.readdir(parent)).filter(
         (name) => name.startsWith(".openclaw-removing-") && name !== path.basename(retired),
@@ -211,10 +186,14 @@ describe("managed removal custody", () => {
       });
     } finally {
       pending.resolve();
-      await completed.promise;
+      await vi.waitFor(() => expect(finished.size).toBe(2), { timeout: 30_000 });
       vi.restoreAllMocks();
-      syncBuiltinESMExports();
     }
+    expect(
+      (await fs.readdir(path.dirname(created.path))).filter((name) =>
+        name.startsWith(".openclaw-removing-"),
+      ),
+    ).toEqual([]);
   });
 
   it("retains hidden dirty work instead of relying on status flags", async () => {

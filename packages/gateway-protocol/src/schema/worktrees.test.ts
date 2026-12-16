@@ -98,6 +98,17 @@ describe("managed worktree protocol schemas", () => {
         bytes: 2048,
         bytesComplete: false,
       },
+      reclaimQueue: [
+        {
+          filesystem: "btrfs:aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+          depth: 300,
+          subvolumes: 280,
+          oldestQueuedAt: 1,
+          reclaimedLastHour: 720,
+          metadataBytesUsed: 4096,
+          aboveHighWaterSince: 2,
+        },
+      ],
       outcome: "partial",
       issues: [{ id: "retained", stage: "snapshots", outcome: "failed", reason: "unavailable" }],
       issueCount: 1,

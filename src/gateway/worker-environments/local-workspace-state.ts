@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
+import fs from "node:fs/promises";
 import path from "node:path";
 import type { LocalWorkspacePauseReason } from "../../agents/sandbox/local-workspace-quiescence.js";
 import type { LocalWorkspacePausePhase } from "../../agents/sandbox/types.js";
-import { nativeWorktreeFilesystem } from "../../agents/worktrees/filesystem-native.js";
 import { requireGit, runGit } from "../../agents/worktrees/git.js";
+import { notifyStorageReclaimQueued } from "../../agents/worktrees/storage-reclaim.js";
 import { composeSessionSourceAssertion } from "../../config/sessions/session-source-authority.js";
 import { observeDiagnosticsTimelinePhases } from "../../infra/diagnostics-timeline.js";
 import { createSubsystemLogger } from "../../logging/subsystem.js";
@@ -751,11 +752,10 @@ export function projectionOperations(
         });
         await cleanupAccepted();
       }
-      await nativeWorktreeFilesystem.remove(parent, {
-        commitGuard: composeSessionSourceAssertion([assertCurrent, workerAuthority.assertCurrent]),
-        signal,
-        workerAuthority,
-      });
+      signal.throwIfAborted();
+      composeSessionSourceAssertion([assertCurrent, workerAuthority.assertCurrent])();
+      await fs.rename(parent, path.join(path.dirname(parent), `.openclaw-retired-${randomUUID()}`));
+      notifyStorageReclaimQueued();
       await store.delete(current(), owner.workerAuthority);
     },
     pendingFileConflict: async () => {

@@ -6,15 +6,9 @@ import { promisify } from "node:util";
 import { readRegularFileSync } from "@openclaw/fs-safe/advanced";
 import { isPathInside } from "@openclaw/fs-safe/path";
 import { hasErrnoCode } from "../../infra/errno.js";
-import { createHostIoPressureProbe } from "../../infra/host-io-pressure.js";
 import { isWorktreePermissionError, RetiredCheckoutInUseError } from "./removal-errors.js";
 import { scanRetiredCheckoutBacklog } from "./retired-worktree-backlog.js";
-import {
-  RETIRED_CHECKOUT_COMPLETE_WITH_PRESSURE,
-  RETIRED_CHECKOUT_IN_USE,
-  RETIRED_CHECKOUT_PRESSURE,
-  RETIRED_CHECKOUT_YIELD,
-} from "./retired-worktree-cleanup-contract.js";
+import { RETIRED_CHECKOUT_IN_USE } from "./retired-worktree-cleanup-contract.js";
 import { inspectIdleRetiredCheckout } from "./retired-worktree-process-use.js";
 
 const run = promisify(execFile);
@@ -58,15 +52,12 @@ function hasTrustedSubvolumeParents(target: string, uid: number): boolean {
 }
 
 async function cleanup(): Promise<void> {
-  const hasIoPressure = createHostIoPressureProbe(directory, process.argv[3] === "resume");
   let entries = 0;
   let bytes = 0;
   const MAX_ENTRIES = 128;
   const MAX_BYTES = 8 * 1024 * 1024;
   const removalRoot = fs.lstatSync(directory, { throwIfNoEntry: false });
   const canonicalRemovalRoot = removalRoot?.isDirectory() ? fs.realpathSync(directory) : undefined;
-
-  let pressured: boolean;
 
   async function removeSubvolume(subvolume: { path: string; dev: number }): Promise<boolean> {
     const current = fs.lstatSync(subvolume.path, { throwIfNoEntry: false });
@@ -106,13 +97,10 @@ async function cleanup(): Promise<void> {
     return true;
   }
 
-  async function remove(target: string, deadline: number): Promise<boolean> {
-    if (performance.now() >= deadline) {
-      return false;
-    }
+  async function remove(target: string): Promise<void> {
     const stat = fs.lstatSync(target, { throwIfNoEntry: false });
     if (!stat) {
-      return true;
+      return;
     }
     let marker: string | undefined;
     if (stat.isDirectory()) {
@@ -150,9 +138,7 @@ async function cleanup(): Promise<void> {
             marker = path.join(target, child.name);
             continue;
           }
-          if (!(await remove(path.join(target, child.name), deadline))) {
-            return false;
-          }
+          await remove(path.join(target, child.name));
         }
       } finally {
         handle.closeSync();
@@ -165,14 +151,8 @@ async function cleanup(): Promise<void> {
     const cost = marker ? 2 : 1;
     if (entries && (entries + cost > MAX_ENTRIES || bytes + size > MAX_BYTES)) {
       await pause(100);
-      if ((pressured = await hasIoPressure())) {
-        return false;
-      }
       entries = 0;
       bytes = 0;
-    }
-    if (performance.now() >= deadline) {
-      return false;
     }
     if (stat.isDirectory()) {
       if (marker) {
@@ -194,33 +174,14 @@ async function cleanup(): Promise<void> {
     }
     entries += cost;
     bytes += size;
-    return true;
   }
 
   try {
-    pressured = await hasIoPressure();
-    if (pressured && removalRoot?.ino !== 256) {
-      process.exitCode = RETIRED_CHECKOUT_PRESSURE;
+    const subvolume = await inspectIdleRetiredCheckout(directory);
+    if (process.platform === "linux" && subvolume && (await removeSubvolume(subvolume))) {
       return;
     }
-    const subvolume = await inspectIdleRetiredCheckout(directory);
-    if (process.platform === "linux") {
-      pressured = (await hasIoPressure()) || pressured;
-      if (subvolume && (await removeSubvolume(subvolume))) {
-        if (pressured || (await hasIoPressure())) {
-          process.exitCode = RETIRED_CHECKOUT_COMPLETE_WITH_PRESSURE;
-        }
-        return;
-      }
-      if (pressured || (subvolume && (pressured = await hasIoPressure()))) {
-        process.exitCode = RETIRED_CHECKOUT_PRESSURE;
-        return;
-      }
-    }
-    const deadline = process.platform === "linux" ? performance.now() + 30_000 : Infinity;
-    if (!(await remove(directory, deadline))) {
-      process.exitCode = pressured ? RETIRED_CHECKOUT_PRESSURE : RETIRED_CHECKOUT_YIELD;
-    }
+    await remove(directory);
   } catch (error) {
     if (isWorktreePermissionError(error)) {
       throw new Error("Retired checkout permission denied", { cause: error });

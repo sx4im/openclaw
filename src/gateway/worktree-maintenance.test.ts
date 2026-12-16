@@ -283,6 +283,12 @@ it("preserves scratch progress when host IO pressure arrives between deletion ba
   }
 });
 
+function mockPressureProbes(logical: () => Promise<boolean>, reclaim = async () => false) {
+  vi.spyOn(hostIoPressure, "createHostIoPressureProbe").mockImplementation((root) =>
+    root === undefined ? logical : reclaim,
+  );
+}
+
 function holdGc(repeat = false, onRun = () => {}) {
   const entered = createDeferred<NonNullable<Parameters<typeof managedWorktrees.gc>[0]>>();
   const release = createDeferred<ManagedWorktreeGcResult>();
@@ -340,35 +346,59 @@ beforeEach(() => {
   vi.spyOn(hostIoPressure, "createHostIoPressureProbe").mockReturnValue(async () => false);
   vi.spyOn(managedWorktrees, "gc").mockResolvedValue(completedResult());
   vi.spyOn(managedWorktrees, "collectArtifacts").mockResolvedValue(completedResult());
+  vi.spyOn(managedWorktrees, "reclaimStorage").mockResolvedValue(0);
   vi.spyOn(managedWorktrees, "maintainGit").mockResolvedValue();
 });
 
-it("starts physical retirement while startup logical cleanup waits for I/O pressure", async () => {
-  vi.spyOn(hostIoPressure, "createHostIoPressureProbe").mockReturnValue(async () => true);
+it.each([
+  { pressure: false, intervalMs: 5_000 },
+  { pressure: true, intervalMs: 30_000 },
+])(
+  "reclaims queued trees every $intervalMs ms while logical cleanup waits (pressure $pressure)",
+  async ({ pressure, intervalMs }) => {
+    mockPressureProbes(
+      async () => false,
+      async () => pressure,
+    );
+    await using fixture = maintenanceFixture();
+    const logical = createDeferred();
+    const gc = vi.spyOn(managedWorktrees, "gc").mockImplementation(async () => {
+      await logical.promise;
+      return completedResult();
+    });
+    const reclaim = vi.spyOn(managedWorktrees, "reclaimStorage").mockResolvedValue(1);
+    try {
+      fixture.start().request();
+      void fixture.run();
+      await vi.waitFor(() => expect(gc).toHaveBeenCalledOnce());
+      await vi.waitFor(() => expect(reclaim).toHaveBeenCalledOnce());
+      await fixture.clock.advanceBy(intervalMs - 1);
+      expect(reclaim).toHaveBeenCalledOnce();
+      await fixture.clock.advanceBy(1);
+      await vi.waitFor(() => expect(reclaim).toHaveBeenCalledTimes(2));
+      await fixture.clock.advanceBy(intervalMs);
+      await vi.waitFor(() => expect(reclaim).toHaveBeenCalledTimes(3));
+      expect(fixture.onError).not.toHaveBeenCalled();
+    } finally {
+      logical.resolve();
+    }
+  },
+);
+
+it("keeps the reclamation loop running after a failed step", async () => {
   await using fixture = maintenanceFixture();
-  const logical = createDeferred();
-  const physical = createDeferred();
-  const gc = vi.spyOn(managedWorktrees, "gc").mockImplementation(async (params = {}) => {
-    expect(params.deferArtifacts).toBe(true);
-    logical.resolve();
-    await params.beforeRemoval!(cleanupRecord);
-    throw new Error("Logical cleanup passed its pressure gate");
-  });
-  vi.spyOn(managedWorktrees, "collectArtifacts").mockImplementation(async (params) => {
-    await logical.promise;
-    expect(await params.admitOrphanRemoval!(false)).toBe(false);
-    expect(await params.admitOrphanRemoval!(true)).toBe(true);
-    fixture.clock.setTime(fixture.scheduler.now() + 4 * 60_000);
-    expect(await params.admitOrphanRemoval!(true)).toBe(false);
-    physical.resolve();
-    return completedResult();
-  });
+  const reclaim = vi
+    .spyOn(managedWorktrees, "reclaimStorage")
+    .mockRejectedValueOnce(new Error("synthetic deletion failure"))
+    .mockResolvedValue(1);
   fixture.start();
   void fixture.run();
-  void fixture.run();
-  await vi.waitFor(() => expect(gc).toHaveBeenCalledOnce());
-  await physical.promise;
-  expect(fixture.onError).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(reclaim).toHaveBeenCalledOnce());
+  await fixture.clock.advanceBy(5_000);
+  await vi.waitFor(() => expect(reclaim).toHaveBeenCalledTimes(2));
+  expect(fixture.onError).toHaveBeenCalledWith(
+    expect.stringContaining("synthetic deletion failure"),
+  );
 });
 
 it("repeats the bounded artifact sweep while logical cleanup stays busy", async () => {
@@ -594,7 +624,7 @@ it("coalesces archives in the maintenance context and sweeps again after in-flig
   expect(gc).toHaveBeenCalledTimes(2);
 });
 
-it.each(["checkout", "template", "orphan"])(
+it.each(["checkout", "template"])(
   "carries scratch pressure into %s backoff without holding GC entry",
   async (kind) => {
     const probe = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
@@ -604,8 +634,6 @@ it.each(["checkout", "template", "orphan"])(
     const gc = vi.spyOn(managedWorktrees, "gc").mockImplementation(async (params = {}) => {
       if (kind === "template") {
         await params.beforeTemplateRemoval!();
-      } else if (kind === "orphan") {
-        await params.beforeOrphanRemoval!();
       } else {
         await params.beforeRemoval!(cleanupRecord);
       }
@@ -755,7 +783,7 @@ it.each([
   ["template", "configuration"],
 ])("pauses %s removal under host pressure and handles %s", async (kind, outcome) => {
   const probe = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
-  vi.spyOn(hostIoPressure, "createHostIoPressureProbe").mockReturnValue(probe);
+  mockPressureProbes(probe);
   const config: OpenClawConfig = {};
   await using fixture = maintenanceFixture(config);
   const removed = vi.fn();
@@ -804,7 +832,7 @@ async function expectSuspensionRetryReady() {
 
 it("yields a sweep paused under host pressure so the next suspension attempt succeeds", async () => {
   const probe = vi.fn().mockResolvedValueOnce(false).mockResolvedValue(true);
-  vi.spyOn(hostIoPressure, "createHostIoPressureProbe").mockReturnValue(probe);
+  mockPressureProbes(probe);
   await using fixture = maintenanceFixture();
   const removed = vi.fn();
   const recordedFailure = vi.fn();
@@ -831,6 +859,26 @@ it("yields a sweep paused under host pressure so the next suspension attempt suc
   expect(gc).toHaveBeenCalledOnce();
   expect(removed).not.toHaveBeenCalled();
   expect(recordedFailure).not.toHaveBeenCalled();
+  expect(fixture.onError).not.toHaveBeenCalled();
+});
+
+it("yields a running reclamation step so the next suspension attempt succeeds", async () => {
+  await using fixture = maintenanceFixture();
+  const started = createDeferred();
+  vi.spyOn(managedWorktrees, "reclaimStorage").mockImplementation(async ({ signal }) => {
+    started.resolve();
+    await new Promise<void>((resolve) => {
+      signal!.addEventListener("abort", () => resolve(), { once: true });
+    });
+    signal!.throwIfAborted();
+    return 0;
+  });
+  fixture.start();
+  void fixture.run();
+  await started.promise;
+
+  expect(suspend("first")).toMatchObject({ status: "busy", reason: "active-work" });
+  await expectSuspensionRetryReady();
   expect(fixture.onError).not.toHaveBeenCalled();
 });
 

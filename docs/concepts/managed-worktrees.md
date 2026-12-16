@@ -505,7 +505,7 @@ APFS and Btrfs operations use isolated native helpers without changing the Gatew
 
 On Windows, point `worktreeRoot` at a directory on a ReFS volume, such as `D:\worktrees`. ReFS provides file block cloning rather than a writable directory snapshot: OpenClaw creates the directory tree and clones each file's data. Full clusters can share storage; partial file tails and filesystem metadata still consume space. The Gateway needs ordinary file access, not administrator access, to clone worktrees on an existing volume.
 
-OpenClaw retains up to four recently used source-template generations per repository, destination root, and checkout mode. Returning to a retained commit reuses its generation without refreshing or rebuilding it; live readers can temporarily keep additional generations until cleanup can retire them. Concurrent creates share one cold build and retain the ready template while cloning independently. While that ready generation has readers, further creates acquire reader custody atomically without waiting for the template mutation lease. An idle template is validated under that lease before reuse. Concurrent callers in the same process share the pending preparation wait, then each acquires its own reader custody instead of queuing another mutation lease. Once all readers settle, the next reuse validates the idle template again. Template retirement stops new readers before touching files and waits for accepted readers to settle. Replacing an unusable generation unpublishes it under a separate registry key; background housekeeping or `openclaw worktrees gc` removes its files and Git registration. The Gateway's five-minute retired-checkout sweep handles them independently of idle worktree cleanup: missing directories skip deletion spacing, directories on disk keep spacing and IO-pressure limits, and generations with readers wait. New requests wait for the replacement build, but do not wait for deletion of the old tree. The old generation continues to occupy disk space until cleanup runs. A changed commit clones a valid source template into a separate generation and advances that clone through Git, writing only changed files. Checkout policy or `.gitattributes` changes rebuild it so transforms apply even to unchanged blobs. The previous generation stays available to readers while its replacement is built; the new commit and content identity become available together after Git finishes. Existing cleanup retires idle generations beyond the four-generation bound. Cleanup retires templates unused for seven days once their readers have settled. Uncertain native operations retain template custody while their process owner is live or unknown. The next template acquisition or cleanup reclaims readers whose process owner is definitely dead, without requiring an OS reboot. Allocation and template mutation leases retain their existing expiry-based recovery. Git continues to own worktree registration, indexes, and branches; the filesystem backend supplies the shared file contents.
+OpenClaw retains up to four recently used source-template generations per repository, destination root, and checkout mode. Returning to a retained commit reuses its generation without refreshing or rebuilding it; live readers can temporarily keep additional generations until cleanup can retire them. Concurrent creates share one cold build and retain the ready template while cloning independently. While that ready generation has readers, further creates acquire reader custody atomically without waiting for the template mutation lease. An idle template is validated under that lease before reuse. Concurrent callers in the same process share the pending preparation wait, then each acquires its own reader custody instead of queuing another mutation lease. Once all readers settle, the next reuse validates the idle template again. Template retirement stops new readers before touching files and waits for accepted readers to settle. Replacing an unusable generation unpublishes it under a separate registry key; background housekeeping or `openclaw worktrees gc` removes its files and Git registration. The Gateway's storage reclamation queue handles them independently of idle worktree cleanup: missing directories clear their registry rows without waiting for a deletion turn, directories on disk wait their turn in the per-filesystem queue, and generations with readers wait. New requests wait for the replacement build, but do not wait for deletion of the old tree. The old generation continues to occupy disk space until cleanup runs. A changed commit clones a valid source template into a separate generation and advances that clone through Git, writing only changed files. Checkout policy or `.gitattributes` changes rebuild it so transforms apply even to unchanged blobs. The previous generation stays available to readers while its replacement is built; the new commit and content identity become available together after Git finishes. Existing cleanup retires idle generations beyond the four-generation bound. Cleanup retires templates unused for seven days once their readers have settled. Uncertain native operations retain template custody while their process owner is live or unknown. The next template acquisition or cleanup reclaims readers whose process owner is definitely dead, without requiring an OS reboot. Allocation and template mutation leases retain their existing expiry-based recovery. Git continues to own worktree registration, indexes, and branches; the filesystem backend supplies the shared file contents.
 
 Sandboxed source-only sessions also reuse templates. Template creation, validation, and index refresh use the same isolated Git configuration as ordinary source-only materialization, so repository filters never run on the host. Ordinary and source-only checkouts have separate template and prepared-checkout slots per repository and destination root. Alternating between them preserves both templates while their content identities still prevent reuse across checkout policies.
 
@@ -1054,8 +1054,6 @@ Ordinary forced checkout removal first renames the captured file tree, then lets
 
 On Linux, the cleanup worker uses `btrfs subvolume delete` for a retired checkout
 that is a Btrfs subvolume when the command and filesystem permissions allow it.
-This operation makes progress under I/O pressure, with an eight-second pause
-in the shared deletion queue after each pressured subvolume deletion.
 The checkout path disappears when the deletion succeeds. Btrfs reclaims its space
 asynchronously. This operation applies to the whole subvolume, including files
 with inode flags such as immutable. Managed worktree run leases protect active
@@ -1067,22 +1065,9 @@ retired checkout also defer deletion.
 
 Other checkouts use batched deletion, which pauses for 100 ms between batches of at most 128 entries
 or 8 MiB of apparent file bytes. An individual larger file occupies its own batch;
-file sizes do not measure physical space reclaimed from shared extents. Between
-batches, the existing host pressure probe checks sustained I/O stalls and current
-or recent slow btrfs commits. On Linux, a current or newly observed commit taking
-at least 500 ms yields the pass even when PSI is low. Deletion also checks the retired
-root's btrfs metadata reservation counter: it pauses at 40 GiB and resumes below
-20 GiB, allowing delayed-reference work to drain even when commits remain fast.
-Missing or inaccessible counters leave ordinary pacing in place. A Linux pass
-that reaches its 30-second time budget rejoins the back of the deletion queue.
-If a recursive pass sees I/O pressure, a newly retired checkout waits 30 seconds
-outside the deletion queue before retrying. A checkout found by a sweep defers
-recursive deletion until the next sweep. A resumed pass in the same deletion attempt
-initially uses the 20 GiB reservation watermark.
-Each pass ignores completed commits from before its first sample. Pending ownership
-protects unfinished trees from orphan GC across passes. Each child retains a separate
-30-minute timeout for stalled operations; a single filesystem call can exceed the
-pass budget. Pacing bounds unlink bursts, but does not guarantee the latency of a filesystem transaction shared with other writers.
+file sizes do not measure physical space reclaimed from shared extents.
+Pending ownership protects unfinished trees from orphan GC. Each deletion child
+retains a 30-minute timeout for stalled operations.
 
 The cleanup receipt and Gateway health log include a count of retired checkout
 directories under the default worktree root at the start of the sweep. The
@@ -1093,17 +1078,36 @@ directories, both totals are lower bounds and the receipt sets
 scan sets `bytesComplete` to false. Shared file extents can keep some of those bytes
 allocated after deletion.
 
-The Gateway sweeps for retired artifacts at startup and every five minutes,
-independently of paced logical cleanup. The sweep handles already-retired
-directories first and stops taking more candidates after four minutes so other
-Gateway maintenance can run between sweeps. The next sweep continues with the
-remaining candidates before revisiting earlier skips. Other orphan removals
-still share the logical removal rate limit and host I/O backoff. The batch log
-reports deletions, the remaining count from the sweep's directory inventory,
-and reasons for skipped entries.
-The sweep skips queued or active deletions. Before claiming a directory, it
-rechecks registered and pending paths under the allocation lease. Activity on an
-unrelated checkout doesn't stop the sweep.
+Retired checkouts, ordinary orphans, unpublished template generations, and expired
+sandbox workspace projections join one storage reclamation queue per filesystem
+(each Btrfs filesystem, or each device elsewhere), oldest first. Host I/O pressure
+slows deletion but never stops it. Each Gateway step reclaims one queued tree per
+filesystem; steps start 5 seconds apart, or 30 seconds apart while the host
+pressure probe reports sustained I/O stalls, slow Btrfs commits, or a Btrfs
+metadata reservation of at least 40 GiB (clearing below 20 GiB). While each
+deletion finishes within that interval, that is at least 720 trees per hour idle
+and 120 under pressure; a slow deletion delays the next step for every
+filesystem. A step starting more than 30 seconds late, such as after host sleep,
+is skipped, and a running step yields to Gateway suspension. A removed checkout
+clears its Git marker before removal returns, then hands its tree to its
+filesystem's deleter, so recreating the name never waits for the backlog.
+Template rows whose directories are gone are cleared up to 32 per step.
+
+While a filesystem's queue holds more than 256 entries, each new managed checkout
+on it first reclaims one queued tree, waiting at most 15 seconds; creation
+proceeds either way. A queue above 256 for over an hour logs one warning.
+
+A protected, busy, or failing entry does not stop the queue: busy entries are
+revisited after five minutes, failed ones after 30 minutes. Artifact cleanup
+only renames ordinary orphans into the queue. `openclaw worktrees gc` drains
+every entry without pacing and reports earlier failures and unreadable directories
+until `--retry-deferred` retries them.
+
+The receipt's optional `reclaimQueue` lists each filesystem's `depth`, queued
+Btrfs `subvolumes`, `oldestQueuedAt`, `reclaimedLastHour` (including immediate
+deletions), `aboveHighWaterSince`, and, on Btrfs, `metadataBytesUsed`.
+Before claiming a directory, the queue rechecks registered and pending paths under
+the allocation lease. Activity on an unrelated checkout doesn't stop reclamation.
 
 In the default root, a retired directory with a worktree ID needs a matching
 removed record in the same parent, even when the worker already removed `.git`.

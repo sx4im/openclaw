@@ -5,7 +5,7 @@ const SLOW_COMMIT_MS = 1_000;
 const RESERVATION_HIGH = 40 * 1024 ** 3;
 const RESERVATION_LOW = 20 * 1024 ** 3;
 
-async function resolveBtrfsReservationCounter(root: string): Promise<string | undefined> {
+export async function resolveBtrfsSysfsDirectory(root: string): Promise<string | undefined> {
   try {
     const directory = await fs.open(root, "r");
     let mountId: string | undefined;
@@ -37,7 +37,7 @@ async function resolveBtrfsReservationCounter(root: string): Promise<string | un
         if (
           (await readKernelCounter(`${base}/devices/${device}/dev`)).trim() === `${major}:${minor}`
         ) {
-          return `${base}/allocation/metadata/bytes_may_use`;
+          return base;
         }
       }
     }
@@ -45,7 +45,7 @@ async function resolveBtrfsReservationCounter(root: string): Promise<string | un
   return undefined;
 }
 
-async function readKernelCounter(filePath: string): Promise<string> {
+export async function readKernelCounter(filePath: string): Promise<string> {
   try {
     const file = await fs.open(filePath, "r");
     try {
@@ -60,12 +60,11 @@ async function readKernelCounter(filePath: string): Promise<string> {
   }
 }
 
-export function createHostIoPressureProbe(root?: string, resume = false): () => Promise<boolean> {
+export function createHostIoPressureProbe(root?: string): () => Promise<boolean> {
   let previous = new Map<string, { commits: number; totalMs: number }>();
   let previousStarted = 0;
-  const reservationCounter =
-    process.platform === "linux" && root ? resolveBtrfsReservationCounter(root) : undefined;
-  let reservationPressure = resume;
+  let reservationCounter: string | undefined;
+  let reservationPressure = false;
   const slowCommitMs = root ? 500 : SLOW_COMMIT_MS;
   return async () => {
     if (process.platform !== "linux") {
@@ -74,7 +73,11 @@ export function createHostIoPressureProbe(root?: string, resume = false): () => 
     const started = performance.now();
     const psi = await readKernelCounter("/proc/pressure/io");
     let pressured = Number(/^some avg10=[\d.]+ avg60=([\d.]+)/m.exec(psi)?.[1]) >= 50;
-    const counter = await reservationCounter;
+    if (root && !reservationCounter) {
+      const base = await resolveBtrfsSysfsDirectory(root).catch(() => undefined);
+      reservationCounter = base && `${base}/allocation/metadata/bytes_may_use`;
+    }
+    const counter = reservationCounter;
     if (counter) {
       const reserved = Number(await readKernelCounter(counter));
       reservationPressure = reserved >= (reservationPressure ? RESERVATION_LOW : RESERVATION_HIGH);

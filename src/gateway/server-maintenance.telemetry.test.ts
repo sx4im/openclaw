@@ -52,6 +52,7 @@ vi.mock("../agents/worktrees/service.js", () => ({
     maintainGit: () => forbiddenDefaultAdapter("worktree Git maintenance"),
     onWarmPoolNeeded: () => () => {},
     prewarm: () => forbiddenDefaultAdapter("worktree warm pool"),
+    reclaimStorage: () => forbiddenDefaultAdapter("worktree storage reclamation"),
   },
 }));
 
